@@ -1,0 +1,120 @@
+-- First, drop the existing unique constraint and modify the table structure
+ALTER TABLE sondage_responses DROP CONSTRAINT IF EXISTS sondage_responses_sondage_id_user_id_key;
+
+-- Add a new column to track if the sondage allows multiple selections
+ALTER TABLE sondages ADD COLUMN allow_multiple_selections BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Modify the sondage_responses table to handle multiple selections
+-- Option 1: Keep separate rows for each selection (recommended)
+-- Add a unique constraint that allows multiple responses per user/sondage
+ALTER TABLE sondage_responses ADD CONSTRAINT unique_user_sondage_option 
+UNIQUE(sondage_id, user_id, selected_option_index);
+
+-- Option 2: Alternative approach - store selected options as an array
+-- If you prefer to store all selections in a single row, you could use:
+-- ALTER TABLE sondage_responses DROP COLUMN selected_option_index;
+-- ALTER TABLE sondage_responses ADD COLUMN selected_option_indices INTEGER[] NOT NULL;
+-- ALTER TABLE sondage_responses ADD CONSTRAINT unique_user_sondage UNIQUE(sondage_id, user_id);
+
+-- Update the policies to handle multiple selections properly
+
+-- Drop existing policies that might conflict
+DROP POLICY IF EXISTS "Allow authenticated users to create responses" ON sondage_responses;
+DROP POLICY IF EXISTS "Allow users to update their own responses" ON sondage_responses;
+
+-- Recreate the insert policy to allow multiple responses per user
+CREATE POLICY "Allow authenticated users to create responses"
+ON sondage_responses FOR INSERT
+WITH CHECK (
+  auth.uid() IS NOT NULL AND
+  user_id = auth.uid() AND
+  EXISTS (
+    SELECT 1 FROM sondages 
+    WHERE sondages.id = sondage_responses.sondage_id 
+    AND sondages.is_active = true
+    AND (sondages.end_date IS NULL OR sondages.end_date > NOW())
+  ) AND
+  -- Ensure the selected option index is valid
+  selected_option_index >= 0 AND
+  selected_option_index < array_length((SELECT options FROM sondages WHERE id = sondage_responses.sondage_id), 1)
+);
+
+-- Allow users to update their own responses
+CREATE POLICY "Allow users to update their own responses"
+ON sondage_responses FOR UPDATE
+USING (auth.uid() = user_id)
+WITH CHECK (
+  auth.uid() = user_id AND
+  -- Ensure the selected option index is valid
+  selected_option_index >= 0 AND
+  selected_option_index < array_length((SELECT options FROM sondages WHERE id = sondage_responses.sondage_id), 1)
+);
+
+-- Create a function to get sondage results with vote counts
+CREATE OR REPLACE FUNCTION get_sondage_results(sondage_uuid UUID)
+RETURNS TABLE(
+  option_index INTEGER,
+  option_text TEXT,
+  vote_count BIGINT
+) AS $$
+BEGIN
+  RETURN QUERY
+  WITH sondage_info AS (
+    SELECT options FROM sondages WHERE id = sondage_uuid
+  ),
+  option_series AS (
+    SELECT generate_series(0, array_length(sondage_info.options, 1) - 1) AS option_index,
+           sondage_info.options
+    FROM sondage_info
+  ),
+  vote_counts AS (
+    SELECT sr.selected_option_index, COUNT(*) as count
+    FROM sondage_responses sr
+    WHERE sr.sondage_id = sondage_uuid
+    GROUP BY sr.selected_option_index
+  )
+  SELECT 
+    os.option_index,
+    os.options[os.option_index + 1] AS option_text,
+    COALESCE(vc.count, 0) AS vote_count
+  FROM option_series os
+  LEFT JOIN vote_counts vc ON os.option_index = vc.selected_option_index
+  ORDER BY os.option_index;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Create a function to check if a user has already voted for a specific option
+CREATE OR REPLACE FUNCTION user_has_voted_for_option(sondage_uuid UUID, user_uuid UUID, option_idx INTEGER)
+RETURNS BOOLEAN AS $$
+BEGIN
+  RETURN EXISTS (
+    SELECT 1 FROM sondage_responses 
+    WHERE sondage_id = sondage_uuid 
+    AND user_id = user_uuid 
+    AND selected_option_index = option_idx
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Create a function to get user's selected options for a sondage
+CREATE OR REPLACE FUNCTION get_user_selections(sondage_uuid UUID, user_uuid UUID)
+RETURNS INTEGER[] AS $$
+BEGIN
+  RETURN ARRAY(
+    SELECT selected_option_index 
+    FROM sondage_responses 
+    WHERE sondage_id = sondage_uuid 
+    AND user_id = user_uuid
+    ORDER BY selected_option_index
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Grant execute permissions on the functions
+GRANT EXECUTE ON FUNCTION get_sondage_results(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION user_has_voted_for_option(UUID, UUID, INTEGER) TO authenticated;
+GRANT EXECUTE ON FUNCTION get_user_selections(UUID, UUID) TO authenticated;
+
+-- Create indexes for better performance with multiple selections
+CREATE INDEX IF NOT EXISTS idx_sondage_responses_user_sondage ON sondage_responses(user_id, sondage_id);
+CREATE INDEX IF NOT EXISTS idx_sondage_responses_option ON sondage_responses(sondage_id, selected_option_index);

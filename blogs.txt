@@ -1,0 +1,261 @@
+-- Create blogs table
+CREATE TABLE blogs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  author_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  is_published BOOLEAN NOT NULL DEFAULT FALSE,
+  published_at TIMESTAMPTZ,
+  tags TEXT[] DEFAULT ARRAY[]::TEXT[],
+  comment_count INTEGER DEFAULT 0
+);
+
+-- Create blog_comments table
+CREATE TABLE blog_comments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  blog_id UUID NOT NULL REFERENCES blogs(id) ON DELETE CASCADE,
+  author_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Create a function to update the updated_at timestamp
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Create triggers for both tables to update timestamps
+CREATE TRIGGER update_blogs_updated_at
+BEFORE UPDATE ON blogs
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_blog_comments_updated_at
+BEFORE UPDATE ON blog_comments
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
+
+-- Create a function to update comment count
+CREATE OR REPLACE FUNCTION update_blog_comment_count()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    UPDATE blogs 
+    SET comment_count = comment_count + 1 
+    WHERE id = NEW.blog_id;
+  ELSIF TG_OP = 'DELETE' THEN
+    UPDATE blogs 
+    SET comment_count = comment_count - 1 
+    WHERE id = OLD.blog_id;
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Create triggers for comment count
+CREATE TRIGGER update_comment_count_insert
+AFTER INSERT ON blog_comments
+FOR EACH ROW
+EXECUTE FUNCTION update_blog_comment_count();
+
+CREATE TRIGGER update_comment_count_delete
+AFTER DELETE ON blog_comments
+FOR EACH ROW
+EXECUTE FUNCTION update_blog_comment_count();
+
+-- Create indexes for better performance
+CREATE INDEX idx_blogs_author_id ON blogs(author_id);
+CREATE INDEX idx_blogs_published ON blogs(is_published);
+CREATE INDEX idx_blog_comments_blog_id ON blog_comments(blog_id);
+CREATE INDEX idx_blog_comments_author_id ON blog_comments(author_id);
+
+-- Set up Row Level Security (RLS) policies
+ALTER TABLE blogs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE blog_comments ENABLE ROW LEVEL SECURITY;
+
+-- BLOGS TABLE POLICIES --
+
+-- Public read access to published blogs
+CREATE POLICY "Allow public read access to published blogs" 
+ON blogs FOR SELECT 
+USING (is_published = true);
+
+-- Teachers and admins can read all blogs (published and unpublished)
+CREATE POLICY "Allow teachers and admins to read all blogs"
+ON blogs FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow teachers to create blogs
+CREATE POLICY "Allow teachers to create blogs"
+ON blogs FOR INSERT
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow teachers to update their own blogs
+CREATE POLICY "Allow teachers to update their own blogs"
+ON blogs FOR UPDATE
+USING (
+  auth.uid() = author_id AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+)
+WITH CHECK (
+  auth.uid() = author_id AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow admins to update any blog
+CREATE POLICY "Allow admins to update any blog"
+ON blogs FOR UPDATE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+)
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- Allow teachers to delete their own blogs
+CREATE POLICY "Allow teachers to delete their own blogs"
+ON blogs FOR DELETE
+USING (
+  auth.uid() = author_id AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow admins to delete any blog
+CREATE POLICY "Allow admins to delete any blog"
+ON blogs FOR DELETE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- BLOG_COMMENTS TABLE POLICIES --
+
+-- Public read access to comments on published blogs
+CREATE POLICY "Allow public read access to comments on published blogs"
+ON blog_comments FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM blogs 
+    WHERE blogs.id = blog_comments.blog_id AND blogs.is_published = true
+  )
+);
+
+-- Teachers and admins can read all comments
+CREATE POLICY "Allow teachers and admins to read all comments"
+ON blog_comments FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow authenticated users to create comments
+CREATE POLICY "Allow authenticated users to create comments"
+ON blog_comments FOR INSERT
+WITH CHECK (
+  auth.uid() IS NOT NULL AND
+  EXISTS (
+    SELECT 1 FROM blogs 
+    WHERE blogs.id = blog_comments.blog_id
+  )
+);
+
+-- Allow comment authors to update their own comments
+CREATE POLICY "Allow comment authors to update their own comments"
+ON blog_comments FOR UPDATE
+USING (auth.uid() = author_id)
+WITH CHECK (auth.uid() = author_id);
+
+-- Allow admins to update any comment
+CREATE POLICY "Allow admins to update any comment"
+ON blog_comments FOR UPDATE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+)
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- Allow comment authors to delete their own comments
+CREATE POLICY "Allow comment authors to delete their own comments"
+ON blog_comments FOR DELETE
+USING (auth.uid() = author_id);
+
+-- Allow admins to delete any comment
+CREATE POLICY "Allow admins to delete any comment"
+ON blog_comments FOR DELETE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- Allow teachers to delete comments on their own blogs
+CREATE POLICY "Allow teachers to delete comments on their own blogs"
+ON blog_comments FOR DELETE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'teacher'
+  )
+  AND EXISTS (
+    SELECT 1 FROM blogs
+    WHERE blogs.id = blog_comments.blog_id
+    AND blogs.author_id = auth.uid()
+  )
+);

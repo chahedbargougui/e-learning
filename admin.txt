@@ -1,0 +1,130 @@
+-- Simple admin check function (kept for potential future use)
+CREATE OR REPLACE FUNCTION is_admin()
+RETURNS BOOLEAN AS $$
+BEGIN
+  RETURN EXISTS (
+    SELECT 1 FROM profiles 
+    WHERE id = auth.uid() AND role = 'admin'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- RLS Policies to match your TypeScript service operations
+-- Note: Run these ALTER statements separately to avoid warnings
+
+-- For profiles table
+CREATE POLICY "Admin full access to profiles"
+ON profiles FOR ALL
+TO service_role
+USING (true);
+
+CREATE POLICY "Users can read own profile"
+ON profiles FOR SELECT
+TO authenticated
+USING (auth.uid() = id);
+
+CREATE POLICY "Users can update own profile"
+ON profiles FOR UPDATE
+TO authenticated
+USING (auth.uid() = id);
+
+-- For teacher_profiles table
+CREATE POLICY "Admin full access to teacher_profiles"
+ON teacher_profiles FOR ALL
+TO service_role
+USING (true);
+
+CREATE POLICY "Teachers can read own profile"
+ON teacher_profiles FOR SELECT
+TO authenticated
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles 
+    WHERE profiles.id = auth.uid() 
+    AND profiles.id = teacher_profiles.profile_id
+  )
+);
+
+CREATE POLICY "Teachers can update own profile"
+ON teacher_profiles FOR UPDATE
+TO authenticated
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles 
+    WHERE profiles.id = auth.uid() 
+    AND profiles.id = teacher_profiles.profile_id
+  )
+);
+
+-- For student_profiles table
+CREATE POLICY "Admin full access to student_profiles"
+ON student_profiles FOR ALL
+TO service_role
+USING (true);
+
+CREATE POLICY "Students can read own profile"
+ON student_profiles FOR SELECT
+TO authenticated
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles 
+    WHERE profiles.id = auth.uid() 
+    AND profiles.id = student_profiles.profile_id
+  )
+);
+
+CREATE POLICY "Students can update own profile"
+ON student_profiles FOR UPDATE
+TO authenticated
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles 
+    WHERE profiles.id = auth.uid() 
+    AND profiles.id = student_profiles.profile_id
+  )
+);
+
+-- Optional: View for getting complete user profiles (matches your getAllUsers method)
+CREATE OR REPLACE VIEW admin_user_profiles AS
+SELECT 
+  p.id,
+  p.username,
+  p.email,
+  p.role,
+  p.avatar_url,
+  p.created_at,
+  p.updated_at,
+  tp.subject_area,
+  tp.qualifications,
+  sp.grade_level,
+  sp.major_subject
+FROM profiles p
+LEFT JOIN teacher_profiles tp ON p.id = tp.profile_id
+LEFT JOIN student_profiles sp ON p.id = sp.profile_id;
+
+-- Grant access to the view for service role
+GRANT SELECT ON admin_user_profiles TO service_role;
+
+-- Storage policies for avatar management (if using Supabase storage)
+-- Note: These should be created in the Supabase dashboard under Storage > Policies
+
+-- Bucket policy examples (create these in Supabase dashboard):
+-- Policy name: "Admin can upload avatars"
+-- Allowed operation: INSERT
+-- Target roles: service_role
+-- Policy definition: true
+
+-- Policy name: "Admin can update avatars" 
+-- Allowed operation: UPDATE
+-- Target roles: service_role
+-- Policy definition: true
+
+-- Policy name: "Admin can delete avatars"
+-- Allowed operation: DELETE  
+-- Target roles: service_role
+-- Policy definition: true
+
+-- Policy name: "Users can view avatars"
+-- Allowed operation: SELECT
+-- Target roles: authenticated, anon
+-- Policy definition: true

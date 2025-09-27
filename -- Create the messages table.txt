@@ -1,0 +1,29 @@
+-- Create the messages table
+CREATE TABLE public.messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  content TEXT NOT NULL,
+  sender_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  is_read BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+-- Enable Row Level Security
+ALTER TABLE public.messages ENABLE ROW LEVEL SECURITY;
+
+-- Create policies for messages table
+CREATE POLICY "Enable read access for all messages" 
+ON public.messages
+FOR SELECT
+USING (true);
+
+CREATE POLICY "Enable insert for authenticated users" 
+ON public.messages
+FOR INSERT
+TO authenticated
+WITH CHECK (true);
+
+-- Create an index for better performance on sender_id
+CREATE INDEX idx_messages_sender_id ON public.messages(sender_id);
+
+-- Create an index for sorting by creation time
+CREATE INDEX idx_messages_created_at ON public.messages(created_at);

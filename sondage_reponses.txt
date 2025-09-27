@@ -1,0 +1,209 @@
+-- Create sondages table
+CREATE TABLE sondages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title TEXT NOT NULL,
+  description TEXT,
+  options TEXT[] NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  end_date TIMESTAMPTZ
+);
+
+-- Create sondage_responses table
+CREATE TABLE sondage_responses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  sondage_id UUID NOT NULL REFERENCES sondages(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  selected_option_index INTEGER NOT NULL,
+  responded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(sondage_id, user_id) -- Prevent duplicate responses from same user
+);
+
+-- Create trigger for updating updated_at timestamp
+CREATE TRIGGER update_sondages_updated_at
+BEFORE UPDATE ON sondages
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at_column();
+
+-- Create indexes for better performance
+CREATE INDEX idx_sondages_created_by ON sondages(created_by);
+CREATE INDEX idx_sondages_is_active ON sondages(is_active);
+CREATE INDEX idx_sondage_responses_sondage_id ON sondage_responses(sondage_id);
+CREATE INDEX idx_sondage_responses_user_id ON sondage_responses(user_id);
+
+-- Enable Row Level Security
+ALTER TABLE sondages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sondage_responses ENABLE ROW LEVEL SECURITY;
+
+-- SONDAGES TABLE POLICIES --
+
+-- Allow authenticated users to read active sondages
+CREATE POLICY "Allow authenticated users to read active sondages"
+ON sondages FOR SELECT
+USING (
+  auth.uid() IS NOT NULL AND is_active = true
+);
+
+-- Allow teachers and admins to read all sondages
+CREATE POLICY "Allow teachers and admins to read all sondages"
+ON sondages FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow teachers and admins to create sondages
+CREATE POLICY "Allow teachers and admins to create sondages"
+ON sondages FOR INSERT
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow teachers to update their own sondages
+CREATE POLICY "Allow teachers to update their own sondages"
+ON sondages FOR UPDATE
+USING (
+  auth.uid() = created_by AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'teacher'
+  )
+)
+WITH CHECK (
+  auth.uid() = created_by AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'teacher'
+  )
+);
+
+-- Allow admins to update any sondage
+CREATE POLICY "Allow admins to update any sondage"
+ON sondages FOR UPDATE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+)
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- Allow teachers to delete their own sondages
+CREATE POLICY "Allow teachers to delete their own sondages"
+ON sondages FOR DELETE
+USING (
+  auth.uid() = created_by AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'teacher'
+  )
+);
+
+-- Allow admins to delete any sondage
+CREATE POLICY "Allow admins to delete any sondage"
+ON sondages FOR DELETE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- SONDAGE_RESPONSES TABLE POLICIES --
+
+-- Allow authenticated users to read responses for active sondages
+CREATE POLICY "Allow authenticated users to read responses for active sondages"
+ON sondage_responses FOR SELECT
+USING (
+  auth.uid() IS NOT NULL AND
+  EXISTS (
+    SELECT 1 FROM sondages 
+    WHERE sondages.id = sondage_responses.sondage_id 
+    AND sondages.is_active = true
+  )
+);
+
+-- Allow teachers and admins to read all responses
+CREATE POLICY "Allow teachers and admins to read all responses"
+ON sondage_responses FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND (profiles.role = 'teacher' OR profiles.role = 'admin')
+  )
+);
+
+-- Allow authenticated users to create responses
+CREATE POLICY "Allow authenticated users to create responses"
+ON sondage_responses FOR INSERT
+WITH CHECK (
+  auth.uid() IS NOT NULL AND
+  user_id = auth.uid() AND
+  EXISTS (
+    SELECT 1 FROM sondages 
+    WHERE sondages.id = sondage_responses.sondage_id 
+    AND sondages.is_active = true
+    AND (sondages.end_date IS NULL OR sondages.end_date > NOW())
+  )
+);
+
+-- Allow users to update their own responses
+CREATE POLICY "Allow users to update their own responses"
+ON sondage_responses FOR UPDATE
+USING (auth.uid() = user_id)
+WITH CHECK (auth.uid() = user_id);
+
+-- Allow admins to update any response
+CREATE POLICY "Allow admins to update any response"
+ON sondage_responses FOR UPDATE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+)
+WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);
+
+-- Allow users to delete their own responses
+CREATE POLICY "Allow users to delete their own responses"
+ON sondage_responses FOR DELETE
+USING (auth.uid() = user_id);
+
+-- Allow admins to delete any response
+CREATE POLICY "Allow admins to delete any response"
+ON sondage_responses FOR DELETE
+USING (
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profiles.id = auth.uid() 
+    AND profiles.role = 'admin'
+  )
+);

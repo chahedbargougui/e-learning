@@ -1,0 +1,103 @@
+CREATE TABLE sondages (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  title TEXT NOT NULL,
+  description TEXT,
+  options TEXT[] NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by UUID NOT NULL REFERENCES auth.users(id),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  end_date TIMESTAMPTZ,
+  CHECK (array_length(options, 1) >= 2) -- At least 2 options required
+);
+
+-- Create index for better performance on active sondages
+CREATE INDEX idx_sondages_active ON sondages(is_active) WHERE is_active = TRUE;
+
+-- Create index for created_by to quickly find user's sondages
+CREATE INDEX idx_sondages_created_by ON sondages(created_by);
+CREATE TABLE sondage_responses (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  sondage_id UUID NOT NULL REFERENCES sondages(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  selected_option_index INTEGER NOT NULL,
+  responded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (sondage_id, user_id) -- Ensure one response per user per sondage
+);
+
+-- Create index for faster lookups by sondage_id
+CREATE INDEX idx_sondage_responses_sondage_id ON sondage_responses(sondage_id);
+
+-- Create index for faster lookups by user_id
+CREATE INDEX idx_sondage_responses_user_id ON sondage_responses(user_id);
+-- Enable RLS on sondages table
+ALTER TABLE sondages ENABLE ROW LEVEL SECURITY;
+
+-- Policies for sondages
+CREATE POLICY "Allow public read access to active sondages" 
+ON sondages FOR SELECT 
+USING (is_active = TRUE);
+
+CREATE POLICY "Allow owners full access to their sondages"
+ON sondages FOR ALL
+USING (auth.uid() = created_by);
+
+CREATE POLICY "Allow admins full access to all sondages"
+ON sondages FOR ALL
+USING (auth.jwt() ->> 'role' = 'admin');
+
+-- Enable RLS on sondage_responses table
+ALTER TABLE sondage_responses ENABLE ROW LEVEL SECURITY;
+
+-- Policies for sondage_responses
+CREATE POLICY "Allow users to create their own responses"
+ON sondage_responses FOR INSERT
+WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Allow users to read their own responses"
+ON sondage_responses FOR SELECT
+USING (auth.uid() = user_id);
+
+CREATE POLICY "Allow sondage owners to read responses to their sondages"
+ON sondage_responses FOR SELECT
+USING (
+  EXISTS (
+    SELECT 1 FROM sondages 
+    WHERE sondages.id = sondage_responses.sondage_id 
+    AND sondages.created_by = auth.uid()
+  )
+);
+
+CREATE POLICY "Allow admins to read all responses"
+ON sondage_responses FOR SELECT
+USING (auth.jwt() ->> 'role' = 'admin');
+-- Function to get total responses for a sondage
+CREATE OR REPLACE FUNCTION get_sondage_responses_count(sondage_id UUID)
+RETURNS INTEGER AS $$
+  SELECT COUNT(*) FROM sondage_responses WHERE sondage_id = $1;
+$$ LANGUAGE SQL STABLE;
+
+-- Function to check if a user has responded to a sondage
+CREATE OR REPLACE FUNCTION has_user_responded(sondage_id UUID, user_id UUID)
+RETURNS BOOLEAN AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM sondage_responses 
+    WHERE sondage_id = $1 AND user_id = $2
+  );
+$$ LANGUAGE SQL STABLE;
+
+-- Function to get option counts for a sondage
+CREATE OR REPLACE FUNCTION get_sondage_option_counts(sondage_id UUID)
+RETURNS TABLE(option_index INTEGER, option_text TEXT, count BIGINT) AS $$
+  SELECT 
+    r.selected_option_index AS option_index,
+    s.options[r.selected_option_index + 1] AS option_text,
+    COUNT(*) AS count
+  FROM 
+    sondage_responses r
+    JOIN sondages s ON r.sondage_id = s.id
+  WHERE 
+    r.sondage_id = $1
+  GROUP BY 
+    r.selected_option_index, s.options[r.selected_option_index + 1];
+$$ LANGUAGE SQL STABLE;
